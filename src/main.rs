@@ -21,6 +21,10 @@ enum Commands {
 
         /// Output file path (defaults to the embedded filename in the current directory; pass "-" for stdout).
         output: Option<PathBuf>,
+
+        /// Open the decoded file with the default OS application after saving.
+        #[arg(long)]
+        open: bool,
     },
 }
 
@@ -194,7 +198,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn run_decode(source: &str, output: Option<&Path>) -> Result<()> {
+async fn run_decode(source: &str, output: Option<&Path>, open_after: bool) -> Result<()> {
     let is_url = source.starts_with("http://") || source.starts_with("https://");
     let mut temp_file: Option<PathBuf> = None;
 
@@ -293,6 +297,22 @@ async fn run_decode(source: &str, output: Option<&Path>) -> Result<()> {
     );
     eprintln!("sha256:   {sha_hex}");
     eprintln!("saved:    {}", out_path.display());
+
+    if open_after {
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "xdg-open";
+
+        let status = Command::new(opener)
+            .arg(&out_path)
+            .status()
+            .await
+            .with_context(|| format!("failed to launch `{opener}` for {}", out_path.display()))?;
+        if !status.success() {
+            bail!("`{opener}` exited with status {status}");
+        }
+    }
     Ok(())
 }
 
@@ -312,8 +332,13 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    if let Some(Commands::Decode { source, output }) = &cli.command {
-        return run_decode(source, output.as_deref()).await;
+    if let Some(Commands::Decode {
+        source,
+        output,
+        open,
+    }) = &cli.command
+    {
+        return run_decode(source, output.as_deref(), *open).await;
     }
 
     // Preview frame render sub-mode
