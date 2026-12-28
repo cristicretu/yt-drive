@@ -215,6 +215,47 @@ pub struct YouTubeBackend {
     seq: AtomicU64,
 }
 
+/// Sanitize and cap a file path into a valid YouTube video title (<= 100 UTF-8 bytes/chars, no `<` or `>`).
+fn sanitize_youtube_title(rel_path: &str) -> String {
+    let cleaned: String = rel_path
+        .chars()
+        .map(|c| {
+            if c == '<' || c == '>' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    let name = if trimmed.is_empty() { "file" } else { trimmed };
+    let full = format!("yt-drive: {name}");
+    if full.len() <= 100 && full.chars().count() <= 100 {
+        return full;
+    }
+    // Truncate cleanly on a UTF-8 char boundary with room for "...".
+    let mut out = String::new();
+    for ch in full.chars() {
+        if out.len() + ch.len_utf8() > 97 || out.chars().count() + 1 > 97 {
+            break;
+        }
+        out.push(ch);
+    }
+    out = out.trim_end().to_string();
+    out.push_str("...");
+    out
+}
+
+/// Sanitize description text for YouTube metadata (no `<` or `>`, bounded length).
+fn sanitize_youtube_description(rel_path: &str) -> String {
+    let cleaned: String = rel_path
+        .chars()
+        .filter(|&c| c != '<' && c != '>' && !c.is_control())
+        .take(500)
+        .collect();
+    format!("Encoded binary storage block managed by yt-drive\nfile: {cleaned}")
+}
+
 impl YouTubeBackend {
     pub fn new(
         data_dir: &Path,
@@ -307,13 +348,19 @@ impl YouTubeBackend {
         Ok(token)
     }
 
-    async fn upload_resumable_unlisted(&self, title: &str, mp4_path: &Path) -> Result<String> {
+    async fn upload_resumable_unlisted(
+        &self,
+        rel_path: &str,
+        mp4_path: &Path,
+    ) -> Result<String> {
         let token = self.bearer_token().await?;
         let mp4_bytes = tokio::fs::read(mp4_path).await?;
+        let title = sanitize_youtube_title(rel_path);
+        let description = sanitize_youtube_description(rel_path);
         let metadata = serde_json::json!({
             "snippet": {
                 "title": title,
-                "description": "Encoded binary storage block managed by yt-drive",
+                "description": description,
                 "categoryId": "28"
             },
             "status": {
@@ -419,9 +466,8 @@ impl StorageBackend for YouTubeBackend {
         .context("encode task panicked")??;
         let enc_secs = t_enc.elapsed().as_secs_f64();
 
-        let title = format!("yt-drive: {rel_path}");
         let t_up = std::time::Instant::now();
-        let video_id = self.upload_resumable_unlisted(&title, &local_mp4).await?;
+        let video_id = self.upload_resumable_unlisted(rel_path, &local_mp4).await?;
         let up_secs = t_up.elapsed().as_secs_f64();
         let dur_secs = stats.total_frames as f64 / self.encode_opts.fps.max(1) as f64;
         info!(
@@ -788,5 +834,32 @@ impl DriveStore {
         }
         self.save_manifest_locked(&guard).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_youtube_title;
+
+    #[test]
+    fn test_sanitize_youtube_title_limits_and_chars() {
+        let long_pdf = "Polycentric_systems_for_coping_with_collective_action_and_global_environmental_change (2) (1).pdf";
+        let t = sanitize_youtube_title(long_pdf);
+        assert!(t.len() <= 100);
+        assert!(t.chars().count() <= 100);
+        assert!(t.ends_with("..."));
+
+        let bad = "foo/<bar>\n\tbaz.txt";
+        let t2 = sanitize_youtube_title(bad);
+        assert!(!t2.contains('<') && !t2.contains('>') && !t2.contains('\n'));
+        assert!(t2.len() <= 100);
+
+        let unicode = "ăîșțâ🔥".repeat(30);
+        let t3 = sanitize_youtube_title(&unicode);
+        assert!(t3.len() <= 100);
+        assert!(t3.chars().count() <= 100);
+        assert!(t3.ends_with("..."));
+
+        assert_eq!(sanitize_youtube_title("   "), "yt-drive: file");
     }
 }
