@@ -2231,6 +2231,7 @@ dependencies = [
  "crc32fast",
  "dashmap",
  "dirs",
+ "flate2",
  "libc",
  "lru 0.12.5",
  "nfsserve",

@@ -16,7 +16,8 @@ const ROOT_ID: fileid3 = 1;
 const VIDEO_MIRROR_FLAG: fileid3 = 1 << 62;
 const VIDEOS_ROOT_ID: fileid3 = ROOT_ID | VIDEO_MIRROR_FLAG;
 const VIDEOS_DIR_NAME: &str = ".videos";
-const FLUSH_DEBOUNCE_MS: u64 = 150;
+const FLUSH_DEBOUNCE_WRITE_MS: u64 = 350;
+const FLUSH_DEBOUNCE_CREATE_MS: u64 = 1500;
 
 fn now_nfstime() -> nfstime3 {
     let d = SystemTime::now()
@@ -413,9 +414,9 @@ impl YtDriveVfs {
         }
     }
 
-    fn schedule_debounced_flush(vfs: Arc<Self>, id: fileid3, expected_gen: u64) {
+    fn schedule_debounced_flush(vfs: Arc<Self>, id: fileid3, expected_gen: u64, delay_ms: u64) {
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(FLUSH_DEBOUNCE_MS)).await;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let should_flush = {
                 let tree = vfs.tree.read().await;
                 match tree.nodes.get(&id) {
@@ -580,7 +581,7 @@ impl NFSFileSystem for YtDriveNfs {
         }
 
         let mut need_flush = false;
-        let mut schedule_gen: Option<u64> = None;
+        let mut schedule_gen: Option<(u64, u64)> = None;
         let mut need_load_before_truncate: Option<(String, u64)> = None;
 
         // Check if we are truncating a persisted, non-staged file to a non-zero size
@@ -651,26 +652,23 @@ impl NFSFileSystem for YtDriveNfs {
                         if !f.ephemeral {
                             f.dirty = true;
                             f.write_gen = f.write_gen.wrapping_add(1);
-                            // Debounce truncate-to-zero so O_TRUNC + immediate write() coalesces
-                            // into a single video encode; flush non-zero resize immediately.
-                            if new_size == 0 {
-                                schedule_gen = Some(f.write_gen);
-                            } else {
-                                need_flush = true;
-                            }
+                            // Always debounce setattr(size): macOS Finder preallocates files with
+                            // ftruncate(size) BEFORE writing any bytes — flushing synchronously here
+                            // would upload a zero-filled dummy video before write() even begins!
+                            schedule_gen = Some((f.write_gen, FLUSH_DEBOUNCE_CREATE_MS));
                         }
                     }
                     match setattr.mtime {
                         set_mtime::DONT_CHANGE => {}
                         set_mtime::SET_TO_SERVER_TIME => {
                             f.mtime = now;
-                            if f.dirty && !f.ephemeral {
+                            if f.dirty && !f.ephemeral && f.size > 0 {
                                 need_flush = true;
                             }
                         }
                         set_mtime::SET_TO_CLIENT_TIME(t) => {
                             f.mtime = t;
-                            if f.dirty && !f.ephemeral {
+                            if f.dirty && !f.ephemeral && f.size > 0 {
                                 need_flush = true;
                             }
                         }
@@ -687,8 +685,8 @@ impl NFSFileSystem for YtDriveNfs {
 
         if need_flush {
             self.inner.flush_file(id).await?;
-        } else if let Some(wgen) = schedule_gen {
-            YtDriveVfs::schedule_debounced_flush(self.inner.clone(), id, wgen);
+        } else if let Some((wgen, delay_ms)) = schedule_gen {
+            YtDriveVfs::schedule_debounced_flush(self.inner.clone(), id, wgen, delay_ms);
         }
 
         Ok(attr)
@@ -864,7 +862,12 @@ impl NFSFileSystem for YtDriveNfs {
         };
 
         if let Some(wgen) = schedule_gen {
-            YtDriveVfs::schedule_debounced_flush(self.inner.clone(), id, wgen);
+            YtDriveVfs::schedule_debounced_flush(
+                self.inner.clone(),
+                id,
+                wgen,
+                FLUSH_DEBOUNCE_WRITE_MS,
+            );
         }
 
         Ok(attr)
@@ -967,7 +970,12 @@ impl NFSFileSystem for YtDriveNfs {
         };
 
         if let Some(wgen) = schedule_gen {
-            YtDriveVfs::schedule_debounced_flush(self.inner.clone(), id, wgen);
+            YtDriveVfs::schedule_debounced_flush(
+                self.inner.clone(),
+                id,
+                wgen,
+                FLUSH_DEBOUNCE_CREATE_MS,
+            );
         }
 
         Ok((id, fattr))

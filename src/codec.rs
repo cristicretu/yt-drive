@@ -1,6 +1,9 @@
 use crate::font::glyph_5x7;
 use anyhow::{Context, Result, anyhow, bail};
 use crc32fast::Hasher as Crc32;
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use reed_solomon::{Decoder as InnerRsDecoder, Encoder as InnerRsEncoder};
 use reed_solomon_erasure::galois_8::ReedSolomon as OuterRs;
 use sha2::{Digest, Sha256};
@@ -10,52 +13,134 @@ use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub const FRAME_WIDTH: usize = 1280;
-pub const FRAME_HEIGHT: usize = 720;
-pub const CELL_SIZE: usize = 8;
-
-/// Top HUD band height (8 rows of 8x8 macroblocks = 64px).
 pub const HUD_HEIGHT: usize = 64;
-/// Calibration strip sits at y = 64..72 (1 row of 8x8 blocks).
 pub const CAL_Y0: usize = 64;
-/// Quiet zone border around the data matrix (multiples of 8).
+pub const CAL_CELL: usize = 8;
 pub const GRID_X0: usize = 16;
 pub const GRID_Y0: usize = 80;
-pub const GRID_COLS: usize = 156; // (1280 - 32) / 8
-pub const GRID_ROWS: usize = 78; // (720 - 80 - 16) / 8
-
-pub const RAW_FRAME_BITS: usize = GRID_COLS * GRID_ROWS; // 12,168 bits
-pub const RAW_FRAME_BYTES: usize = RAW_FRAME_BITS / 8; // 1,521 bytes
-
-/// Concatenated Inner Reed-Solomon parameters: 6 interleaved RS(253, 229) blocks per frame.
-/// Each block corrects up to 12 unknown byte errors -> 72 arbitrary corrupted bytes per frame
-/// (up to 576 contiguous burst bits).
-pub const INNER_BLOCKS: usize = 6;
-pub const INNER_DATA_LEN: usize = 229;
-pub const INNER_ECC_LEN: usize = 24;
-pub const INNER_CODEWORD_LEN: usize = INNER_DATA_LEN + INNER_ECC_LEN; // 253
-pub const INNER_ENCODED_BYTES: usize = INNER_BLOCKS * INNER_CODEWORD_LEN; // 1,518 <= 1,521
-pub const FRAME_PAYLOAD_BYTES: usize = INNER_BLOCKS * INNER_DATA_LEN; // 1,374
+pub const GRID_MARGIN_BOTTOM: usize = 16;
 
 pub const FRAME_HEADER_BYTES: usize = 66;
-pub const SHARD_DATA_BYTES: usize = FRAME_PAYLOAD_BYTES - FRAME_HEADER_BYTES; // 1,308
-
-/// Outer Reed-Solomon stripe parameters across frames.
 pub const MAX_STRIPE_DATA_SHARDS: usize = 16;
 
-const FRAME_MAGIC: &[u8; 4] = b"YTD1";
-const STREAM_MAGIC: &[u8; 4] = b"YTF1";
-const FORMAT_VERSION: u8 = 1;
+const FRAME_MAGIC_V1: &[u8; 4] = b"YTD1";
+const FRAME_MAGIC_V2: &[u8; 4] = b"YTD2";
+const STREAM_MAGIC_V1: &[u8; 4] = b"YTF1";
+const STREAM_MAGIC_V2: &[u8; 4] = b"YTF2";
+const FORMAT_VERSION_V1: u8 = 1;
+const FORMAT_VERSION_V2: u8 = 2;
 const FLAG_PARITY: u8 = 0x01;
+const STREAM_FLAG_DEFLATE: u8 = 0x01;
 
 const LUMA_BLACK: u8 = 16;
 const LUMA_WHITE: u8 = 235;
 const CHROMA_NEUTRAL: u8 = 128;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecProfile {
+    /// Legacy 720p 8x8 luma blocks (1,308 net payload bytes/frame).
+    V1_720p,
+    /// High-density 1440p 4x4 luma blocks (24,790 net payload bytes/frame — 19x density).
+    V2_1440p,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProfileSpec {
+    pub profile: CodecProfile,
+    pub width: usize,
+    pub height: usize,
+    pub cell_size: usize,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub raw_frame_bytes: usize,
+    pub inner_blocks: usize,
+    pub inner_data_len: usize,
+    pub inner_ecc_len: usize,
+    pub inner_cw_len: usize,
+    pub inner_encoded_bytes: usize,
+    pub frame_payload_bytes: usize,
+    pub shard_data_bytes: usize,
+    pub frame_magic: [u8; 4],
+    pub version: u8,
+}
+
+impl CodecProfile {
+    pub const fn spec(self) -> ProfileSpec {
+        match self {
+            CodecProfile::V1_720p => {
+                let width = 1280;
+                let height = 720;
+                let cell_size = 8;
+                let grid_cols = (width - 2 * GRID_X0) / cell_size; // 156
+                let grid_rows = (height - GRID_Y0 - GRID_MARGIN_BOTTOM) / cell_size; // 78
+                let raw_frame_bytes = (grid_cols * grid_rows) / 8; // 1,521
+                let inner_blocks = 6;
+                let inner_data_len = 229;
+                let inner_ecc_len = 24;
+                let inner_cw_len = inner_data_len + inner_ecc_len; // 253
+                let inner_encoded_bytes = inner_blocks * inner_cw_len; // 1,518
+                let frame_payload_bytes = inner_blocks * inner_data_len; // 1,374
+                let shard_data_bytes = frame_payload_bytes - FRAME_HEADER_BYTES; // 1,308
+                ProfileSpec {
+                    profile: self,
+                    width,
+                    height,
+                    cell_size,
+                    grid_cols,
+                    grid_rows,
+                    raw_frame_bytes,
+                    inner_blocks,
+                    inner_data_len,
+                    inner_ecc_len,
+                    inner_cw_len,
+                    inner_encoded_bytes,
+                    frame_payload_bytes,
+                    shard_data_bytes,
+                    frame_magic: *FRAME_MAGIC_V1,
+                    version: FORMAT_VERSION_V1,
+                }
+            }
+            CodecProfile::V2_1440p => {
+                let width = 2560;
+                let height = 1440;
+                let cell_size = 4;
+                let grid_cols = (width - 2 * GRID_X0) / cell_size; // 632
+                let grid_rows = (height - GRID_Y0 - GRID_MARGIN_BOTTOM) / cell_size; // 336
+                let raw_frame_bytes = (grid_cols * grid_rows) / 8; // 26,544
+                let inner_blocks = 104;
+                let inner_data_len = 239;
+                let inner_ecc_len = 16;
+                let inner_cw_len = inner_data_len + inner_ecc_len; // 255
+                let inner_encoded_bytes = inner_blocks * inner_cw_len; // 26,520
+                let frame_payload_bytes = inner_blocks * inner_data_len; // 24,856
+                let shard_data_bytes = frame_payload_bytes - FRAME_HEADER_BYTES; // 24,790
+                ProfileSpec {
+                    profile: self,
+                    width,
+                    height,
+                    cell_size,
+                    grid_cols,
+                    grid_rows,
+                    raw_frame_bytes,
+                    inner_blocks,
+                    inner_data_len,
+                    inner_ecc_len,
+                    inner_cw_len,
+                    inner_encoded_bytes,
+                    frame_payload_bytes,
+                    shard_data_bytes,
+                    frame_magic: *FRAME_MAGIC_V2,
+                    version: FORMAT_VERSION_V2,
+                }
+            }
+        }
+    }
+}
+
 /// Deterministic fixed whitening mask (xorshift64) applied to encoded frame bytes
-/// so long runs of 0x00/0xFF still produce balanced 50/50 luma density for H.264/VP9 rate control.
-fn whitening_mask() -> [u8; INNER_ENCODED_BYTES] {
-    let mut mask = [0u8; INNER_ENCODED_BYTES];
+/// so long runs of 0x00/0xFF still produce balanced 50/50 luma density for H.264/VP9/AV1.
+fn whitening_mask(len: usize) -> Vec<u8> {
+    let mut mask = vec![0u8; len];
     let mut state: u64 = 0x5954_4452_4956_4531; // "YTDRIVE1"
     for b in &mut mask {
         state ^= state << 13;
@@ -68,17 +153,25 @@ fn whitening_mask() -> [u8; INNER_ENCODED_BYTES] {
 
 #[derive(Debug, Clone)]
 pub struct EncodeOptions {
+    pub profile: CodecProfile,
     pub fps: u32,
     pub crf: u8,
     pub preset: String,
+    /// Use `-g 1` (all-intra) to skip wasted P-frame motion search on whitened data frames.
+    pub all_intra: bool,
+    /// Apply fast deflate pre-compression when it shrinks payload by >= 5%.
+    pub compress: bool,
 }
 
 impl Default for EncodeOptions {
     fn default() -> Self {
         Self {
-            fps: 15,
-            crf: 28,
-            preset: "veryfast".to_string(),
+            profile: CodecProfile::V2_1440p,
+            fps: 24,
+            crf: 34,
+            preset: "medium".to_string(),
+            all_intra: true,
+            compress: true,
         }
     }
 }
@@ -86,6 +179,8 @@ impl Default for EncodeOptions {
 #[derive(Debug, Clone)]
 pub struct EncodeStats {
     pub input_bytes: usize,
+    pub stored_payload_bytes: usize,
+    pub compressed: bool,
     pub mp4_bytes: u64,
     pub total_frames: usize,
     pub data_frames: usize,
@@ -140,29 +235,58 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn parity_shards_for(data_shards: usize) -> usize {
-    // At least 25% parity and minimum 2 full parity frames per stripe.
-    data_shards.div_ceil(4).max(2)
+fn parity_shards_for(profile: CodecProfile, data_shards: usize) -> usize {
+    match profile {
+        CodecProfile::V1_720p => data_shards.div_ceil(4).max(2),
+        // V2: >= 12.5% parity with minimum 2 full dropped frames recoverable per stripe.
+        CodecProfile::V2_1440p => data_shards.div_ceil(8).max(2),
+    }
 }
 
-/// Build all outer-RS encoded frame packets for a file.
-pub fn build_frame_packets(filename: &str, data: &[u8]) -> Result<(Vec<FramePacket>, EncodeStats)> {
+fn maybe_deflate(data: &[u8], enable: bool) -> (Vec<u8>, bool) {
+    if !enable || data.len() < 256 {
+        return (data.to_vec(), false);
+    }
+    let mut enc = DeflateEncoder::new(Vec::with_capacity(data.len() / 2), Compression::fast());
+    if enc.write_all(data).is_ok()
+        && let Ok(compressed) = enc.finish()
+        && compressed.len() < (data.len() * 95) / 100
+    {
+        return (compressed, true);
+    }
+    (data.to_vec(), false)
+}
+
+/// Build all outer-RS encoded frame packets for a file using the given profile.
+pub fn build_frame_packets_with_options(
+    filename: &str,
+    data: &[u8],
+    profile: CodecProfile,
+    compress: bool,
+) -> Result<(Vec<FramePacket>, EncodeStats)> {
+    let spec = profile.spec();
     let file_sha256 = sha256_bytes(data);
     let name_bytes = filename.as_bytes();
     if name_bytes.len() > u16::MAX as usize {
         bail!("filename too long ({} bytes)", name_bytes.len());
     }
 
-    // Stream framing: [YTF1][file_size:u64][name_len:u16][name][raw_file_bytes]
-    let mut stream = Vec::with_capacity(4 + 8 + 2 + name_bytes.len() + data.len());
-    stream.extend_from_slice(STREAM_MAGIC);
+    let (body, is_compressed) = maybe_deflate(data, compress);
+    let stored_payload_bytes = body.len();
+
+    // Stream framing YTF2: [YTF2][flags:u8][orig_size:u64][body_len:u64][name_len:u16][name][body]
+    let mut stream = Vec::with_capacity(4 + 1 + 8 + 8 + 2 + name_bytes.len() + body.len());
+    stream.extend_from_slice(STREAM_MAGIC_V2);
+    stream.push(if is_compressed { STREAM_FLAG_DEFLATE } else { 0 });
     stream.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    stream.extend_from_slice(&(body.len() as u64).to_le_bytes());
     stream.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
     stream.extend_from_slice(name_bytes);
-    stream.extend_from_slice(data);
+    stream.extend_from_slice(&body);
 
     let total_stream_bytes = stream.len() as u64;
-    let total_data_shards = stream.len().div_ceil(SHARD_DATA_BYTES).max(1);
+    let shard_len = spec.shard_data_bytes;
+    let total_data_shards = stream.len().div_ceil(shard_len).max(1);
     let total_stripes = total_data_shards.div_ceil(MAX_STRIPE_DATA_SHARDS);
 
     let mut packets = Vec::new();
@@ -172,23 +296,23 @@ pub fn build_frame_packets(filename: &str, data: &[u8]) -> Result<(Vec<FramePack
         let start_shard = stripe_id * MAX_STRIPE_DATA_SHARDS;
         let end_shard = ((stripe_id + 1) * MAX_STRIPE_DATA_SHARDS).min(total_data_shards);
         let k = end_shard - start_shard;
-        let m = parity_shards_for(k);
+        let m = parity_shards_for(profile, k);
         total_parity_frames += m;
 
         let mut shards: Vec<Vec<u8>> = Vec::with_capacity(k + m);
         for local_idx in 0..k {
             let global_shard = start_shard + local_idx;
-            let byte_start = global_shard * SHARD_DATA_BYTES;
-            let mut shard = vec![0u8; SHARD_DATA_BYTES];
+            let byte_start = global_shard * shard_len;
+            let mut shard = vec![0u8; shard_len];
             if byte_start < stream.len() {
-                let byte_end = (byte_start + SHARD_DATA_BYTES).min(stream.len());
+                let byte_end = (byte_start + shard_len).min(stream.len());
                 let slice = &stream[byte_start..byte_end];
                 shard[..slice.len()].copy_from_slice(slice);
             }
             shards.push(shard);
         }
         for _ in 0..m {
-            shards.push(vec![0u8; SHARD_DATA_BYTES]);
+            shards.push(vec![0u8; shard_len]);
         }
 
         let rs = OuterRs::new(k, m).context("failed to initialize outer Reed-Solomon codec")?;
@@ -212,6 +336,8 @@ pub fn build_frame_packets(filename: &str, data: &[u8]) -> Result<(Vec<FramePack
 
     let stats = EncodeStats {
         input_bytes: data.len(),
+        stored_payload_bytes,
+        compressed: is_compressed,
         mp4_bytes: 0,
         total_frames: packets.len(),
         data_frames: total_data_shards,
@@ -223,11 +349,20 @@ pub fn build_frame_packets(filename: &str, data: &[u8]) -> Result<(Vec<FramePack
     Ok((packets, stats))
 }
 
+pub fn build_frame_packets(filename: &str, data: &[u8]) -> Result<(Vec<FramePacket>, EncodeStats)> {
+    build_frame_packets_with_options(filename, data, CodecProfile::V2_1440p, true)
+}
+
 /// Serialize a FramePacket into inner-RS protected, interleaved, whitened frame bytes.
-pub fn encode_packet_bytes(pkt: &FramePacket, mask: &[u8; INNER_ENCODED_BYTES]) -> [u8; RAW_FRAME_BYTES] {
-    let mut payload = [0u8; FRAME_PAYLOAD_BYTES];
-    payload[0..4].copy_from_slice(FRAME_MAGIC);
-    payload[4] = FORMAT_VERSION;
+pub fn encode_packet_bytes(
+    pkt: &FramePacket,
+    spec: &ProfileSpec,
+    mask: &[u8],
+    inner_enc: &InnerRsEncoder,
+) -> Vec<u8> {
+    let mut payload = vec![0u8; spec.frame_payload_bytes];
+    payload[0..4].copy_from_slice(&spec.frame_magic);
+    payload[4] = spec.version;
     payload[5] = if pkt.is_parity { FLAG_PARITY } else { 0 };
     payload[6..10].copy_from_slice(&pkt.stripe_id.to_le_bytes());
     payload[10..12].copy_from_slice(&pkt.shard_idx.to_le_bytes());
@@ -235,69 +370,64 @@ pub fn encode_packet_bytes(pkt: &FramePacket, mask: &[u8; INNER_ENCODED_BYTES]) 
     payload[14..16].copy_from_slice(&pkt.parity_shards.to_le_bytes());
     payload[16..20].copy_from_slice(&pkt.total_stripes.to_le_bytes());
     payload[20..28].copy_from_slice(&pkt.total_stream_bytes.to_le_bytes());
-    payload[28..30].copy_from_slice(&(SHARD_DATA_BYTES as u16).to_le_bytes());
+    payload[28..30].copy_from_slice(&(spec.shard_data_bytes as u16).to_le_bytes());
     payload[30..62].copy_from_slice(&pkt.file_sha256);
 
-    payload[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + SHARD_DATA_BYTES]
+    payload[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + spec.shard_data_bytes]
         .copy_from_slice(&pkt.shard_bytes);
 
     let mut crc = Crc32::new();
     crc.update(&payload[0..62]);
-    crc.update(&payload[FRAME_HEADER_BYTES..FRAME_PAYLOAD_BYTES]);
+    crc.update(&payload[FRAME_HEADER_BYTES..spec.frame_payload_bytes]);
     let checksum = crc.finalize();
     payload[62..66].copy_from_slice(&checksum.to_le_bytes());
 
-    // Inner RS(253, 229) across 6 interleaved blocks.
-    let inner_enc = InnerRsEncoder::new(INNER_ECC_LEN);
-    let mut out = [0u8; RAW_FRAME_BYTES];
-    for b in 0..INNER_BLOCKS {
-        let block_in = &payload[b * INNER_DATA_LEN..(b + 1) * INNER_DATA_LEN];
+    let mut out = vec![0xA5u8; spec.raw_frame_bytes];
+    for b in 0..spec.inner_blocks {
+        let block_in = &payload[b * spec.inner_data_len..(b + 1) * spec.inner_data_len];
         let codeword = inner_enc.encode(block_in);
-        debug_assert_eq!(codeword.len(), INNER_CODEWORD_LEN);
-        for i in 0..INNER_CODEWORD_LEN {
-            let pos = i * INNER_BLOCKS + b;
+        debug_assert_eq!(codeword.len(), spec.inner_cw_len);
+        for i in 0..spec.inner_cw_len {
+            let pos = i * spec.inner_blocks + b;
             out[pos] = codeword[i] ^ mask[pos];
         }
-    }
-    // Tail padding bytes (3 bytes) are filled with balanced 0xA5 pattern.
-    for slot in &mut out[INNER_ENCODED_BYTES..RAW_FRAME_BYTES] {
-        *slot = 0xA5;
     }
     out
 }
 
 /// Decode raw frame bytes back into a CRC-verified FramePacket + inner RS corrected symbol count.
 pub fn decode_packet_bytes(
-    raw: &[u8; RAW_FRAME_BYTES],
-    mask: &[u8; INNER_ENCODED_BYTES],
+    raw: &[u8],
+    spec: &ProfileSpec,
+    mask: &[u8],
+    inner_dec: &InnerRsDecoder,
 ) -> Result<(FramePacket, usize)> {
-    let inner_dec = InnerRsDecoder::new(INNER_ECC_LEN);
-    let mut payload = [0u8; FRAME_PAYLOAD_BYTES];
+    let mut payload = vec![0u8; spec.frame_payload_bytes];
     let mut total_corrected = 0usize;
 
-    let mut cw = [0u8; INNER_CODEWORD_LEN];
-    for b in 0..INNER_BLOCKS {
-        for i in 0..INNER_CODEWORD_LEN {
-            let pos = i * INNER_BLOCKS + b;
+    let mut cw = vec![0u8; spec.inner_cw_len];
+    for b in 0..spec.inner_blocks {
+        for i in 0..spec.inner_cw_len {
+            let pos = i * spec.inner_blocks + b;
             cw[i] = raw[pos] ^ mask[pos];
         }
         let (buf, errs) = inner_dec
             .correct_err_count(&cw, None)
             .map_err(|_| anyhow!("inner RS uncorrectable errors in block {b}"))?;
         total_corrected += errs;
-        payload[b * INNER_DATA_LEN..(b + 1) * INNER_DATA_LEN].copy_from_slice(buf.data());
+        payload[b * spec.inner_data_len..(b + 1) * spec.inner_data_len].copy_from_slice(buf.data());
     }
 
-    if &payload[0..4] != FRAME_MAGIC {
+    if &payload[0..4] != &spec.frame_magic {
         bail!("invalid frame magic");
     }
-    if payload[4] != FORMAT_VERSION {
+    if payload[4] != spec.version {
         bail!("unsupported format version {}", payload[4]);
     }
     let expected_crc = u32::from_le_bytes(payload[62..66].try_into().unwrap());
     let mut crc = Crc32::new();
     crc.update(&payload[0..62]);
-    crc.update(&payload[FRAME_HEADER_BYTES..FRAME_PAYLOAD_BYTES]);
+    crc.update(&payload[FRAME_HEADER_BYTES..spec.frame_payload_bytes]);
     if crc.finalize() != expected_crc {
         bail!("frame CRC32 mismatch");
     }
@@ -310,13 +440,13 @@ pub fn decode_packet_bytes(
     let total_stripes = u32::from_le_bytes(payload[16..20].try_into().unwrap());
     let total_stream_bytes = u64::from_le_bytes(payload[20..28].try_into().unwrap());
     let shard_len = u16::from_le_bytes(payload[28..30].try_into().unwrap()) as usize;
-    if shard_len != SHARD_DATA_BYTES {
+    if shard_len != spec.shard_data_bytes {
         bail!("unexpected shard_len {shard_len}");
     }
     let mut file_sha256 = [0u8; 32];
     file_sha256.copy_from_slice(&payload[30..62]);
 
-    let shard_bytes = payload[FRAME_HEADER_BYTES..FRAME_PAYLOAD_BYTES].to_vec();
+    let shard_bytes = payload[FRAME_HEADER_BYTES..spec.frame_payload_bytes].to_vec();
 
     Ok((
         FramePacket {
@@ -371,28 +501,30 @@ fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
 
 fn draw_rect_yuv(
     yuv: &mut [u8],
+    width: usize,
+    height: usize,
     x0: usize,
     y0: usize,
     w: usize,
     h: usize,
     color: (u8, u8, u8),
 ) {
-    let y_size = FRAME_WIDTH * FRAME_HEIGHT;
-    let uv_w = FRAME_WIDTH / 2;
-    let uv_size = uv_w * (FRAME_HEIGHT / 2);
+    let y_size = width * height;
+    let uv_w = width / 2;
+    let uv_size = uv_w * (height / 2);
     let (y_plane, uv_planes) = yuv.split_at_mut(y_size);
     let (u_plane, v_plane) = uv_planes.split_at_mut(uv_size);
 
-    let x1 = (x0 + w).min(FRAME_WIDTH);
-    let y1 = (y0 + h).min(FRAME_HEIGHT);
+    let x1 = (x0 + w).min(width);
+    let y1 = (y0 + h).min(height);
     for y in y0..y1 {
-        let row = &mut y_plane[y * FRAME_WIDTH + x0..y * FRAME_WIDTH + x1];
+        let row = &mut y_plane[y * width + x0..y * width + x1];
         row.fill(color.0);
     }
     let ux0 = x0 / 2;
     let ux1 = x1.div_ceil(2).min(uv_w);
     let uy0 = y0 / 2;
-    let uy1 = y1.div_ceil(2).min(FRAME_HEIGHT / 2);
+    let uy1 = y1.div_ceil(2).min(height / 2);
     for uy in uy0..uy1 {
         u_plane[uy * uv_w + ux0..uy * uv_w + ux1].fill(color.1);
         v_plane[uy * uv_w + ux0..uy * uv_w + ux1].fill(color.2);
@@ -401,6 +533,8 @@ fn draw_rect_yuv(
 
 fn draw_text_yuv(
     yuv: &mut [u8],
+    width: usize,
+    height: usize,
     x: usize,
     y: usize,
     scale: usize,
@@ -410,7 +544,7 @@ fn draw_text_yuv(
     let mut cx = x;
     let advance = 6 * scale;
     for ch in text.chars() {
-        if cx + 5 * scale >= FRAME_WIDTH {
+        if cx + 5 * scale >= width {
             break;
         }
         let rows = glyph_5x7(ch);
@@ -419,6 +553,8 @@ fn draw_text_yuv(
                 if (bits >> (4 - rx)) & 1 == 1 {
                     draw_rect_yuv(
                         yuv,
+                        width,
+                        height,
                         cx + rx * scale,
                         y + ry * scale,
                         scale,
@@ -432,18 +568,22 @@ fn draw_text_yuv(
     }
 }
 
-/// Render a full 1280x720 YUV420p frame into `yuv` (must be `FRAME_WIDTH * FRAME_HEIGHT * 3 / 2` bytes).
+/// Render a full YUV420p frame for the given `ProfileSpec`.
 pub fn render_frame_yuv420p(
     yuv: &mut [u8],
-    frame_bytes: &[u8; RAW_FRAME_BYTES],
+    spec: &ProfileSpec,
+    frame_bytes: &[u8],
     filename: &str,
     input_bytes: usize,
     frame_idx: usize,
     total_frames: usize,
     pkt: &FramePacket,
 ) {
-    let y_size = FRAME_WIDTH * FRAME_HEIGHT;
-    let uv_size = (FRAME_WIDTH / 2) * (FRAME_HEIGHT / 2);
+    let w = spec.width;
+    let h = spec.height;
+    let cell = spec.cell_size;
+    let y_size = w * h;
+    let uv_size = (w / 2) * (h / 2);
     debug_assert_eq!(yuv.len(), y_size + 2 * uv_size);
 
     // 1. Fill entire frame with studio black luma and neutral chroma.
@@ -454,85 +594,114 @@ pub fn render_frame_yuv420p(
     let hud_bg = rgb_to_yuv(15, 19, 24);
     let hud_track = rgb_to_yuv(34, 44, 56);
     let hud_accent = if pkt.is_parity {
-        rgb_to_yuv(245, 158, 11) // amber for parity frames
+        rgb_to_yuv(245, 158, 11)
     } else {
-        rgb_to_yuv(56, 189, 248) // crisp cyan-blue for data frames
+        rgb_to_yuv(56, 189, 248)
     };
     let text_primary = rgb_to_yuv(240, 244, 248);
     let text_muted = rgb_to_yuv(165, 179, 196);
 
-    draw_rect_yuv(yuv, 0, 0, FRAME_WIDTH, HUD_HEIGHT, hud_bg);
-    // Progress track along bottom 4px of HUD (y = 60..64)
-    draw_rect_yuv(yuv, 0, HUD_HEIGHT - 4, FRAME_WIDTH, 4, hud_track);
-    let fill_w = ((frame_idx + 1) * FRAME_WIDTH) / total_frames.max(1);
-    draw_rect_yuv(yuv, 0, HUD_HEIGHT - 4, fill_w.max(8), 4, hud_accent);
+    draw_rect_yuv(yuv, w, h, 0, 0, w, HUD_HEIGHT, hud_bg);
+    draw_rect_yuv(yuv, w, h, 0, HUD_HEIGHT - 4, w, 4, hud_track);
+    let fill_w = ((frame_idx + 1) * w) / total_frames.max(1);
+    draw_rect_yuv(yuv, w, h, 0, HUD_HEIGHT - 4, fill_w.max(8), 4, hud_accent);
 
-    // Top HUD line 1 (scale 3 -> 21px tall, cleanly readable on phone)
-    let short_name = truncate_ascii(filename, 28);
+    let max_name = if w >= 2000 { 52 } else { 28 };
+    let short_name = truncate_ascii(filename, max_name);
     let size_str = format_human_size(input_bytes);
     let header_left = format!("YT-DRIVE  {short_name}  ({size_str})");
-    draw_text_yuv(yuv, 16, 8, 3, &header_left, text_primary);
+    draw_text_yuv(yuv, w, h, 16, 8, 3, &header_left, text_primary);
 
-    // Right-aligned frame counter on line 1
     let frame_tag = format!("F {:03}/{:03}", frame_idx + 1, total_frames);
     let tag_w = frame_tag.len() * 6 * 3;
-    let tag_x = FRAME_WIDTH.saturating_sub(tag_w + 16);
-    draw_text_yuv(yuv, tag_x, 8, 3, &frame_tag, hud_accent);
+    let tag_x = w.saturating_sub(tag_w + 16);
+    draw_text_yuv(yuv, w, h, tag_x, 8, 3, &frame_tag, hud_accent);
 
-    // Top HUD line 2 (scale 2 -> 14px tall)
     let kind_label = if pkt.is_parity { "RS-PARITY" } else { "DATA-SHARD" };
     let sha_prefix = hex_encode(&pkt.file_sha256[..6]).to_uppercase();
     let line2 = format!(
-        "{kind_label}  STRIPE {}/{}  SHARD {}/{}  OUTER RS({}+{})  INNER RS(253,229)  SHA256:{}",
+        "{kind_label}  {}P {}X{}  STRIPE {}/{}  SHARD {}/{}  OUTER RS({}+{})  INNER RS({},{})  SHA256:{}",
+        h,
+        cell,
+        cell,
         pkt.stripe_id + 1,
         pkt.total_stripes,
         pkt.shard_idx + 1,
         pkt.data_shards + pkt.parity_shards,
         pkt.data_shards,
         pkt.parity_shards,
+        spec.inner_cw_len,
+        spec.inner_data_len,
         sha_prefix
     );
-    draw_text_yuv(yuv, 16, 38, 2, &line2, text_muted);
+    draw_text_yuv(yuv, w, h, 16, 38, 2, &line2, text_muted);
 
     // 3. Calibration strip at y = 64..72: alternating white/black 8x8 blocks across full width.
     let y_plane = &mut yuv[..y_size];
-    for col in 0..(FRAME_WIDTH / CELL_SIZE) {
+    for col in 0..(w / CAL_CELL) {
         let luma = if col % 2 == 0 { LUMA_WHITE } else { LUMA_BLACK };
-        let x0 = col * CELL_SIZE;
-        for dy in 0..CELL_SIZE {
-            let row_start = (CAL_Y0 + dy) * FRAME_WIDTH + x0;
-            y_plane[row_start..row_start + CELL_SIZE].fill(luma);
+        let x0 = col * CAL_CELL;
+        for dy in 0..CAL_CELL {
+            let row_start = (CAL_Y0 + dy) * w + x0;
+            y_plane[row_start..row_start + CAL_CELL].fill(luma);
         }
     }
 
-    // 4. Data matrix: 156 x 78 cells of 8x8 luma-only blocks at exact 8x8 DCT boundaries.
-    for row in 0..GRID_ROWS {
-        let py_base = GRID_Y0 + row * CELL_SIZE;
-        for col in 0..GRID_COLS {
-            let bit_idx = row * GRID_COLS + col;
-            let byte_idx = bit_idx >> 3;
-            let bit_in_byte = 7 - (bit_idx & 7);
-            let bit = (frame_bytes[byte_idx] >> bit_in_byte) & 1;
-            let luma = if bit == 1 { LUMA_WHITE } else { LUMA_BLACK };
-
-            let px0 = GRID_X0 + col * CELL_SIZE;
-            for dy in 0..CELL_SIZE {
-                let offset = (py_base + dy) * FRAME_WIDTH + px0;
-                y_plane[offset..offset + CELL_SIZE].fill(luma);
+    // 4. Data matrix: luma-only blocks aligned cleanly to 4x4 or 8x8 DCT boundaries.
+    if cell == 4 {
+        for row in 0..spec.grid_rows {
+            let py_base = GRID_Y0 + row * 4;
+            let row_bit_base = row * spec.grid_cols;
+            // Render first scanline of this 4-pixel-tall cell row, then copy it 3 times!
+            let line0_off = py_base * w + GRID_X0;
+            for col in 0..spec.grid_cols {
+                let bit_idx = row_bit_base + col;
+                let bit = (frame_bytes[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1;
+                let luma = if bit == 1 { LUMA_WHITE } else { LUMA_BLACK };
+                let x = line0_off + col * 4;
+                y_plane[x] = luma;
+                y_plane[x + 1] = luma;
+                y_plane[x + 2] = luma;
+                y_plane[x + 3] = luma;
+            }
+            let row_px_len = spec.grid_cols * 4;
+            for dy in 1..4 {
+                let dst = (py_base + dy) * w + GRID_X0;
+                y_plane.copy_within(line0_off..line0_off + row_px_len, dst);
+            }
+        }
+    } else {
+        for row in 0..spec.grid_rows {
+            let py_base = GRID_Y0 + row * cell;
+            let row_bit_base = row * spec.grid_cols;
+            let line0_off = py_base * w + GRID_X0;
+            for col in 0..spec.grid_cols {
+                let bit_idx = row_bit_base + col;
+                let bit = (frame_bytes[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1;
+                let luma = if bit == 1 { LUMA_WHITE } else { LUMA_BLACK };
+                let x = line0_off + col * cell;
+                y_plane[x..x + cell].fill(luma);
+            }
+            let row_px_len = spec.grid_cols * cell;
+            for dy in 1..cell {
+                let dst = (py_base + dy) * w + GRID_X0;
+                y_plane.copy_within(line0_off..line0_off + row_px_len, dst);
             }
         }
     }
 }
 
-/// Sample a decoded 1280x720 grayscale (luma-only) frame back into RAW_FRAME_BYTES.
-/// Uses the calibration strip for dynamic threshold adaptation and samples only the inner
-/// 4x4 core of each 8x8 block to reject H.264/VP9 deblocking filter bleed.
-pub fn sample_luma_frame(luma: &[u8]) -> Result<[u8; RAW_FRAME_BYTES]> {
-    if luma.len() != FRAME_WIDTH * FRAME_HEIGHT {
+/// Sample a decoded grayscale (luma-only) frame back into raw frame bytes.
+/// Uses the calibration strip for dynamic threshold adaptation and inner core sampling
+/// (2x2 core for 4x4 cells, 4x4 core for 8x8 cells) to reject H.264/VP9/AV1 deblocking bleed.
+pub fn sample_luma_frame(luma: &[u8], spec: &ProfileSpec) -> Result<Vec<u8>> {
+    let w = spec.width;
+    let h = spec.height;
+    if luma.len() != w * h {
         bail!(
             "unexpected luma frame size {} (expected {})",
             luma.len(),
-            FRAME_WIDTH * FRAME_HEIGHT
+            w * h
         );
     }
 
@@ -542,15 +711,16 @@ pub fn sample_luma_frame(luma: &[u8]) -> Result<[u8; RAW_FRAME_BYTES]> {
     let mut black_sum: u64 = 0;
     let mut black_cnt: u64 = 0;
 
-    let total_cols = FRAME_WIDTH / CELL_SIZE;
-    for col in 4..(total_cols - 4) {
-        let x0 = col * CELL_SIZE;
+    let cal_cols = w / CAL_CELL;
+    for col in 4..(cal_cols - 4) {
+        let x0 = col * CAL_CELL;
         let mut cell_sum: u64 = 0;
         for dy in 2..6 {
-            let row_off = (CAL_Y0 + dy) * FRAME_WIDTH + x0;
-            for dx in 2..6 {
-                cell_sum += luma[row_off + dx] as u64;
-            }
+            let row_off = (CAL_Y0 + dy) * w + x0;
+            cell_sum += luma[row_off + 2] as u64
+                + luma[row_off + 3] as u64
+                + luma[row_off + 4] as u64
+                + luma[row_off + 5] as u64;
         }
         if col % 2 == 0 {
             white_sum += cell_sum;
@@ -563,28 +733,51 @@ pub fn sample_luma_frame(luma: &[u8]) -> Result<[u8; RAW_FRAME_BYTES]> {
 
     let avg_white = white_sum / white_cnt.max(1);
     let avg_black = black_sum / black_cnt.max(1);
-    let threshold_x16: u64 = if avg_white > avg_black + 30 {
-        ((avg_white + avg_black) / 2) * 16
+    let mid = if avg_white > avg_black + 30 {
+        (avg_white + avg_black) / 2
     } else {
-        128 * 16
+        128
     };
 
-    let mut out = [0u8; RAW_FRAME_BYTES];
-    for row in 0..GRID_ROWS {
-        let py_base = GRID_Y0 + row * CELL_SIZE;
-        for col in 0..GRID_COLS {
-            let px0 = GRID_X0 + col * CELL_SIZE;
-            let mut sum: u64 = 0;
-            for dy in 2..6 {
-                let row_off = (py_base + dy) * FRAME_WIDTH + px0;
-                sum += luma[row_off + 2] as u64
-                    + luma[row_off + 3] as u64
-                    + luma[row_off + 4] as u64
-                    + luma[row_off + 5] as u64;
+    let mut out = vec![0u8; spec.raw_frame_bytes];
+    if spec.cell_size == 4 {
+        let threshold_x4 = mid * 4;
+        for row in 0..spec.grid_rows {
+            let r1 = (GRID_Y0 + row * 4 + 1) * w + GRID_X0;
+            let r2 = r1 + w;
+            let bit_base = row * spec.grid_cols;
+            for col in 0..spec.grid_cols {
+                let x = col * 4;
+                let sum = luma[r1 + x + 1] as u64
+                    + luma[r1 + x + 2] as u64
+                    + luma[r2 + x + 1] as u64
+                    + luma[r2 + x + 2] as u64;
+                if sum >= threshold_x4 {
+                    let bit_idx = bit_base + col;
+                    out[bit_idx >> 3] |= 1 << (7 - (bit_idx & 7));
+                }
             }
-            if sum >= threshold_x16 {
-                let bit_idx = row * GRID_COLS + col;
-                out[bit_idx >> 3] |= 1 << (7 - (bit_idx & 7));
+        }
+    } else {
+        let cell = spec.cell_size;
+        let threshold_x16 = mid * 16;
+        for row in 0..spec.grid_rows {
+            let py_base = GRID_Y0 + row * cell;
+            let bit_base = row * spec.grid_cols;
+            for col in 0..spec.grid_cols {
+                let px0 = GRID_X0 + col * cell;
+                let mut sum: u64 = 0;
+                for dy in 2..6 {
+                    let row_off = (py_base + dy) * w + px0;
+                    sum += luma[row_off + 2] as u64
+                        + luma[row_off + 3] as u64
+                        + luma[row_off + 4] as u64
+                        + luma[row_off + 5] as u64;
+                }
+                if sum >= threshold_x16 {
+                    let bit_idx = bit_base + col;
+                    out[bit_idx >> 3] |= 1 << (7 - (bit_idx & 7));
+                }
             }
         }
     }
@@ -592,43 +785,59 @@ pub fn sample_luma_frame(luma: &[u8]) -> Result<[u8; RAW_FRAME_BYTES]> {
     Ok(out)
 }
 
-/// Encode arbitrary file bytes into a lossy H.264/YUV420p MP4 video via `ffmpeg`.
+fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
+
+/// Encode arbitrary file bytes into a lossy H.264/YUV420p MP4 video via `ffmpeg`,
+/// rendering & inner-RS encoding frames in parallel across CPU cores.
 pub fn encode_to_mp4(
     filename: &str,
     data: &[u8],
     out_mp4: &Path,
     opts: &EncodeOptions,
 ) -> Result<EncodeStats> {
-    let (packets, mut stats) = build_frame_packets(filename, data)?;
-    let mask = whitening_mask();
+    let spec = opts.profile.spec();
+    let (packets, mut stats) =
+        build_frame_packets_with_options(filename, data, opts.profile, opts.compress)?;
+    let mask = whitening_mask(spec.inner_encoded_bytes);
     let total_frames = packets.len();
 
+    let mut args = vec![
+        "-y".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        "-s".to_string(),
+        format!("{}x{}", spec.width, spec.height),
+        "-r".to_string(),
+        opts.fps.to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-preset".to_string(),
+        opts.preset.clone(),
+        "-crf".to_string(),
+        opts.crf.to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+    ];
+    if opts.all_intra {
+        args.push("-g".to_string());
+        args.push("1".to_string());
+    }
+
     let mut child = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "-s",
-            &format!("{FRAME_WIDTH}x{FRAME_HEIGHT}"),
-            "-r",
-            &opts.fps.to_string(),
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            &opts.preset,
-            "-crf",
-            &opts.crf.to_string(),
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ])
+        .args(&args)
         .arg(out_mp4)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -651,26 +860,74 @@ pub fn encode_to_mp4(
         buf
     });
 
-    let yuv_len = FRAME_WIDTH * FRAME_HEIGHT * 3 / 2;
-    let mut yuv_buf = vec![0u8; yuv_len];
+    let yuv_len = spec.width * spec.height * 3 / 2;
+    let threads = worker_count().min(total_frames.max(1));
+    let batch_size = (threads * 2).min(16);
     let mut write_err: Option<std::io::Error> = None;
 
-    for (idx, pkt) in packets.iter().enumerate() {
-        let frame_bytes = encode_packet_bytes(pkt, &mask);
-        render_frame_yuv420p(
-            &mut yuv_buf,
-            &frame_bytes,
-            filename,
-            data.len(),
-            idx,
-            total_frames,
-            pkt,
-        );
-        if let Err(e) = stdin.write_all(&yuv_buf) {
-            write_err = Some(e);
+    for batch_start in (0..total_frames).step_by(batch_size) {
+        let batch_end = (batch_start + batch_size).min(total_frames);
+        let batch_len = batch_end - batch_start;
+        let mut batch_yuvs: Vec<Vec<u8>> = (0..batch_len).map(|_| vec![0u8; yuv_len]).collect();
+
+        if threads <= 1 || batch_len == 1 {
+            let inner_enc = InnerRsEncoder::new(spec.inner_ecc_len);
+            for (local_i, yuv_buf) in batch_yuvs.iter_mut().enumerate() {
+                let idx = batch_start + local_i;
+                let pkt = &packets[idx];
+                let fb = encode_packet_bytes(pkt, &spec, &mask, &inner_enc);
+                render_frame_yuv420p(
+                    yuv_buf,
+                    &spec,
+                    &fb,
+                    filename,
+                    data.len(),
+                    idx,
+                    total_frames,
+                    pkt,
+                );
+            }
+        } else {
+            let mask_ref = &mask;
+            let pkts_slice = &packets[batch_start..batch_end];
+            let per_thread = batch_len.div_ceil(threads);
+            std::thread::scope(|s| {
+                for (t_idx, yuv_chunk) in batch_yuvs.chunks_mut(per_thread).enumerate() {
+                    let chunk_start = t_idx * per_thread;
+                    let chunk_pkts = &pkts_slice[chunk_start..chunk_start + yuv_chunk.len()];
+                    s.spawn(move || {
+                        let inner_enc = InnerRsEncoder::new(spec.inner_ecc_len);
+                        for (j, yuv_buf) in yuv_chunk.iter_mut().enumerate() {
+                            let global_idx = batch_start + chunk_start + j;
+                            let pkt = &chunk_pkts[j];
+                            let fb = encode_packet_bytes(pkt, &spec, mask_ref, &inner_enc);
+                            render_frame_yuv420p(
+                                yuv_buf,
+                                &spec,
+                                &fb,
+                                filename,
+                                data.len(),
+                                global_idx,
+                                total_frames,
+                                pkt,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+
+        for yuv_buf in &batch_yuvs {
+            if let Err(e) = stdin.write_all(yuv_buf) {
+                write_err = Some(e);
+                break;
+            }
+        }
+        if write_err.is_some() {
             break;
         }
     }
+
     let _ = stdin.flush();
     drop(stdin);
 
@@ -678,10 +935,7 @@ pub fn encode_to_mp4(
     let stderr_text = stderr_thread.join().unwrap_or_default();
 
     if !status.success() {
-        bail!(
-            "ffmpeg encode failed ({status}): {}",
-            stderr_text.trim()
-        );
+        bail!("ffmpeg encode failed ({status}): {}", stderr_text.trim());
     }
     if let Some(e) = write_err {
         return Err(e).context("failed writing raw frames to ffmpeg stdin");
@@ -691,8 +945,8 @@ pub fn encode_to_mp4(
     Ok(stats)
 }
 
-/// Reassemble file bytes from decoded (possibly partial/reordered/duplicated) FramePackets
-/// using outer Reed-Solomon erasure recovery and full SHA-256 verification.
+/// Reassemble file bytes from decoded FramePackets using outer Reed-Solomon erasure recovery
+/// and full SHA-256 verification. Supports both YTF1 (legacy uncompressed) and YTF2 (deflate).
 pub fn reconstruct_from_packets(
     packets: Vec<FramePacket>,
     frames_read: usize,
@@ -708,7 +962,6 @@ pub fn reconstruct_from_packets(
     let total_stream_bytes = packets[0].total_stream_bytes as usize;
     let expected_sha = packets[0].file_sha256;
 
-    // Group shards by stripe_id, tracking (k, m) and deduplicating shard_idx.
     struct StripeAccum {
         k: usize,
         m: usize,
@@ -739,7 +992,7 @@ pub fn reconstruct_from_packets(
         }
     }
 
-    let mut stream = Vec::with_capacity(total_stream_bytes + SHARD_DATA_BYTES);
+    let mut stream = Vec::with_capacity(total_stream_bytes + 32_768);
     let mut outer_rs_recovered_frames = 0usize;
 
     for sid in 0..total_stripes {
@@ -778,17 +1031,43 @@ pub fn reconstruct_from_packets(
     }
     stream.truncate(total_stream_bytes);
 
-    if stream.len() < 14 || &stream[0..4] != STREAM_MAGIC {
+    let (filename, data) = if stream.len() >= 23 && &stream[0..4] == STREAM_MAGIC_V2 {
+        let flags = stream[4];
+        let orig_size = u64::from_le_bytes(stream[5..13].try_into().unwrap()) as usize;
+        let body_len = u64::from_le_bytes(stream[13..21].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(stream[21..23].try_into().unwrap()) as usize;
+        let payload_start = 23 + name_len;
+        if payload_start + body_len > stream.len() {
+            bail!("corrupted YTF2 stream length metadata");
+        }
+        let filename = String::from_utf8_lossy(&stream[23..payload_start]).into_owned();
+        let raw_body = &stream[payload_start..payload_start + body_len];
+        let data = if (flags & STREAM_FLAG_DEFLATE) != 0 {
+            let mut dec = DeflateDecoder::new(raw_body);
+            let mut out = Vec::with_capacity(orig_size);
+            dec.read_to_end(&mut out)
+                .context("deflate decompression failed")?;
+            out
+        } else {
+            raw_body.to_vec()
+        };
+        if data.len() != orig_size {
+            bail!("decoded size mismatch ({} != {orig_size})", data.len());
+        }
+        (filename, data)
+    } else if stream.len() >= 14 && &stream[0..4] == STREAM_MAGIC_V1 {
+        let file_size = u64::from_le_bytes(stream[4..12].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(stream[12..14].try_into().unwrap()) as usize;
+        let payload_start = 14 + name_len;
+        if payload_start + file_size > stream.len() {
+            bail!("corrupted YTF1 stream length metadata");
+        }
+        let filename = String::from_utf8_lossy(&stream[14..payload_start]).into_owned();
+        let data = stream[payload_start..payload_start + file_size].to_vec();
+        (filename, data)
+    } else {
         bail!("invalid yt-drive stream header");
-    }
-    let file_size = u64::from_le_bytes(stream[4..12].try_into().unwrap()) as usize;
-    let name_len = u16::from_le_bytes(stream[12..14].try_into().unwrap()) as usize;
-    let payload_start = 14 + name_len;
-    if payload_start + file_size > stream.len() {
-        bail!("corrupted stream length metadata");
-    }
-    let filename = String::from_utf8_lossy(&stream[14..payload_start]).into_owned();
-    let data = stream[payload_start..payload_start + file_size].to_vec();
+    };
 
     let actual_sha = sha256_bytes(&data);
     if actual_sha != expected_sha {
@@ -813,25 +1092,62 @@ pub fn reconstruct_from_packets(
     })
 }
 
-/// Decode a video file (MP4, WebM, MKV, etc.) back into bit-exact verified original file bytes
-/// by streaming luma frames from `ffmpeg`.
-pub fn decode_from_video(video_path: &Path) -> Result<DecodedFile> {
-    let mut child = Command::new("ffmpeg")
+/// Probe native video dimensions via `ffprobe` to automatically select V2 (1440p) or V1 (720p)
+/// and skip redundant software scaling when dimensions already match.
+fn detect_video_profile(video_path: &Path) -> (CodecProfile, bool) {
+    let out = Command::new("ffprobe")
         .args([
-            "-loglevel",
+            "-v",
             "error",
-            "-i",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
         ])
         .arg(video_path)
-        .args([
+        .output();
+
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        let s = String::from_utf8_lossy(&o.stdout);
+        if let Some((w_str, h_str)) = s.trim().split_once('x')
+            && let (Ok(w), Ok(h)) = (w_str.parse::<usize>(), h_str.parse::<usize>())
+        {
+            if w <= 1600 {
+                return (CodecProfile::V1_720p, w == 1280 && h == 720);
+            }
+            return (CodecProfile::V2_1440p, w == 2560 && h == 1440);
+        }
+    }
+    (CodecProfile::V2_1440p, false)
+}
+
+/// Decode a video file (MP4, WebM, MKV, AV1, VP9, H.264) back into bit-exact verified original
+/// file bytes, auto-detecting V2 (1440p 4x4) vs legacy V1 (720p 8x8) and decoding frames in parallel.
+pub fn decode_from_video(video_path: &Path) -> Result<DecodedFile> {
+    let (profile, native_match) = detect_video_profile(video_path);
+    decode_from_video_with_profile(video_path, profile, native_match)
+}
+
+pub fn decode_from_video_with_profile(
+    video_path: &Path,
+    profile: CodecProfile,
+    native_match: bool,
+) -> Result<DecodedFile> {
+    let spec = profile.spec();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-loglevel", "error", "-i"]).arg(video_path);
+    if !native_match {
+        cmd.args([
             "-vf",
-            &format!("scale={FRAME_WIDTH}:{FRAME_HEIGHT}:flags=neighbor"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "pipe:1",
-        ])
+            &format!("scale={}:{}:flags=neighbor", spec.width, spec.height),
+        ]);
+    }
+    let mut child = cmd
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -853,39 +1169,87 @@ pub fn decode_from_video(video_path: &Path) -> Result<DecodedFile> {
         buf
     });
 
-    let mask = whitening_mask();
-    let frame_len = FRAME_WIDTH * FRAME_HEIGHT;
-    let mut luma_buf = vec![0u8; frame_len];
+    let mask = whitening_mask(spec.inner_encoded_bytes);
+    let frame_len = spec.width * spec.height;
+    let threads = worker_count();
+    let batch_cap = (threads * 2).min(16);
+
     let mut packets = Vec::new();
     let mut frames_read = 0usize;
     let mut corrupted_frames = 0usize;
     let mut inner_rs_corrected_bytes = 0usize;
 
     loop {
-        let mut filled = 0usize;
-        while filled < frame_len {
-            let n = stdout
-                .read(&mut luma_buf[filled..])
-                .context("failed reading decoded frame from ffmpeg")?;
-            if n == 0 {
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(batch_cap);
+        for _ in 0..batch_cap {
+            let mut luma_buf = vec![0u8; frame_len];
+            let mut filled = 0usize;
+            while filled < frame_len {
+                let n = stdout
+                    .read(&mut luma_buf[filled..])
+                    .context("failed reading decoded frame from ffmpeg")?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled < frame_len {
                 break;
             }
-            filled += n;
+            batch.push(luma_buf);
         }
-        if filled == 0 {
+
+        if batch.is_empty() {
             break;
         }
-        if filled < frame_len {
-            break;
-        }
-        frames_read += 1;
-        match sample_luma_frame(&luma_buf).and_then(|raw| decode_packet_bytes(&raw, &mask)) {
-            Ok((pkt, corrected)) => {
-                inner_rs_corrected_bytes += corrected;
-                packets.push(pkt);
-            }
-            Err(_) => {
-                corrupted_frames += 1;
+        frames_read += batch.len();
+
+        let results: Vec<Result<(FramePacket, usize)>> = if threads <= 1 || batch.len() == 1 {
+            let inner_dec = InnerRsDecoder::new(spec.inner_ecc_len);
+            batch
+                .iter()
+                .map(|luma| {
+                    sample_luma_frame(luma, &spec)
+                        .and_then(|raw| decode_packet_bytes(&raw, &spec, &mask, &inner_dec))
+                })
+                .collect()
+        } else {
+            let mask_ref = &mask;
+            let per_thread = batch.len().div_ceil(threads);
+            let mut out_chunks: Vec<Vec<Result<(FramePacket, usize)>>> = Vec::new();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = batch
+                    .chunks(per_thread)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let inner_dec = InnerRsDecoder::new(spec.inner_ecc_len);
+                            chunk
+                                .iter()
+                                .map(|luma| {
+                                    sample_luma_frame(luma, &spec).and_then(|raw| {
+                                        decode_packet_bytes(&raw, &spec, mask_ref, &inner_dec)
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    out_chunks.push(h.join().unwrap());
+                }
+            });
+            out_chunks.into_iter().flatten().collect()
+        };
+
+        for res in results {
+            match res {
+                Ok((pkt, corrected)) => {
+                    inner_rs_corrected_bytes += corrected;
+                    packets.push(pkt);
+                }
+                Err(_) => {
+                    corrupted_frames += 1;
+                }
             }
         }
     }
@@ -905,19 +1269,19 @@ pub fn decode_from_video(video_path: &Path) -> Result<DecodedFile> {
 }
 
 /// Convert a YUV420p frame buffer to crisp RGB24 and write it as a PNG file.
-pub fn write_yuv420p_as_png(yuv: &[u8], out_png: &Path) -> Result<()> {
-    let y_size = FRAME_WIDTH * FRAME_HEIGHT;
-    let uv_w = FRAME_WIDTH / 2;
-    let uv_size = uv_w * (FRAME_HEIGHT / 2);
+pub fn write_yuv420p_as_png(yuv: &[u8], width: usize, height: usize, out_png: &Path) -> Result<()> {
+    let y_size = width * height;
+    let uv_w = width / 2;
+    let uv_size = uv_w * (height / 2);
     let y_plane = &yuv[..y_size];
     let u_plane = &yuv[y_size..y_size + uv_size];
     let v_plane = &yuv[y_size + uv_size..y_size + 2 * uv_size];
 
-    let mut rgb = vec![0u8; FRAME_WIDTH * FRAME_HEIGHT * 3];
-    for y in 0..FRAME_HEIGHT {
+    let mut rgb = vec![0u8; width * height * 3];
+    for y in 0..height {
         let uy = y / 2;
-        for x in 0..FRAME_WIDTH {
-            let yv = y_plane[y * FRAME_WIDTH + x] as f32 - 16.0;
+        for x in 0..width {
+            let yv = y_plane[y * width + x] as f32 - 16.0;
             let uv = u_plane[uy * uv_w + (x / 2)] as f32 - 128.0;
             let vv = v_plane[uy * uv_w + (x / 2)] as f32 - 128.0;
 
@@ -925,7 +1289,7 @@ pub fn write_yuv420p_as_png(yuv: &[u8], out_png: &Path) -> Result<()> {
             let g = (1.164 * yv - 0.392 * uv - 0.813 * vv).clamp(0.0, 255.0) as u8;
             let b = (1.164 * yv + 2.017 * uv).clamp(0.0, 255.0) as u8;
 
-            let idx = (y * FRAME_WIDTH + x) * 3;
+            let idx = (y * width + x) * 3;
             rgb[idx] = r;
             rgb[idx + 1] = g;
             rgb[idx + 2] = b;
@@ -935,7 +1299,7 @@ pub fn write_yuv420p_as_png(yuv: &[u8], out_png: &Path) -> Result<()> {
     let file = File::create(out_png)
         .with_context(|| format!("failed to create preview PNG {}", out_png.display()))?;
     let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, FRAME_WIDTH as u32, FRAME_HEIGHT as u32);
+    let mut encoder = png::Encoder::new(w, width as u32, height as u32);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header()?;
@@ -950,15 +1314,19 @@ pub fn render_preview_png(
     frame_idx: usize,
     out_png: &Path,
 ) -> Result<EncodeStats> {
-    let (packets, stats) = build_frame_packets(filename, data)?;
-    let mask = whitening_mask();
+    let profile = CodecProfile::V2_1440p;
+    let spec = profile.spec();
+    let (packets, stats) = build_frame_packets_with_options(filename, data, profile, true)?;
+    let mask = whitening_mask(spec.inner_encoded_bytes);
+    let inner_enc = InnerRsEncoder::new(spec.inner_ecc_len);
     let idx = frame_idx.min(packets.len().saturating_sub(1));
     let pkt = &packets[idx];
-    let frame_bytes = encode_packet_bytes(pkt, &mask);
+    let frame_bytes = encode_packet_bytes(pkt, &spec, &mask, &inner_enc);
 
-    let mut yuv = vec![0u8; FRAME_WIDTH * FRAME_HEIGHT * 3 / 2];
+    let mut yuv = vec![0u8; spec.width * spec.height * 3 / 2];
     render_frame_yuv420p(
         &mut yuv,
+        &spec,
         &frame_bytes,
         filename,
         data.len(),
@@ -966,7 +1334,7 @@ pub fn render_preview_png(
         packets.len(),
         pkt,
     );
-    write_yuv420p_as_png(&yuv, out_png)?;
+    write_yuv420p_as_png(&yuv, spec.width, spec.height, out_png)?;
     Ok(stats)
 }
 
@@ -975,7 +1343,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn make_synthetic_png_bytes() -> Vec<u8> {
+    fn make_incompressible_png_and_random(size: usize) -> Vec<u8> {
         let mut buf = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut buf, 128, 128);
@@ -983,15 +1351,21 @@ mod tests {
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().unwrap();
             let mut pixels = vec![0u8; 128 * 128 * 3];
-            for y in 0..128 {
-                for x in 0..128 {
-                    let i = (y * 128 + x) * 3;
-                    pixels[i] = ((x * 2) ^ (y * 3)) as u8;
-                    pixels[i + 1] = ((x.wrapping_mul(7) + y.wrapping_mul(11)) & 0xFF) as u8;
-                    pixels[i + 2] = ((x + y) * 2) as u8;
-                }
+            let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+            for p in &mut pixels {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *p = (rng & 0xFF) as u8;
             }
             writer.write_image_data(&pixels).unwrap();
+        }
+        let mut rng: u64 = 0xCAFE_BABE_DEAD_BEEF;
+        while buf.len() < size {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            buf.push((rng & 0xFF) as u8);
         }
         buf
     }
@@ -999,13 +1373,8 @@ mod tests {
     #[test]
     fn test_survival_h264_crf28_and_vp9_crf32_real_transcode() {
         let tmp = TempDir::new().unwrap();
-        // Mix real PNG binary + repetitive source-like bytes (~24 KiB -> multiple stripes + parity)
-        let mut payload = make_synthetic_png_bytes();
-        let text_chunk = b"fn yt_drive_block_codec() -> [u8; 32] { /* YouTube survival test */ }\n";
-        for i in 0..240 {
-            payload.extend_from_slice(text_chunk);
-            payload.push((i & 0xFF) as u8);
-        }
+        // ~150 KiB incompressible binary (multi-frame V2 1440p 4x4)
+        let payload = make_incompressible_png_and_random(150_000);
         let orig_sha = sha256_bytes(&payload);
 
         let initial_mp4 = tmp.path().join("encoded.mp4");
@@ -1016,7 +1385,7 @@ mod tests {
             &EncodeOptions::default(),
         )
         .unwrap();
-        assert!(stats.total_frames >= 10);
+        assert!(stats.total_frames >= 8);
         assert!(stats.parity_frames >= 2);
 
         // 1) Brutal YouTube-style H.264 re-encode (2nd generation lossy CRF 28 YUV420p)
@@ -1079,17 +1448,19 @@ mod tests {
 
     #[test]
     fn test_reed_solomon_recovery_under_injected_corruption_and_dropped_frames() {
-        // Create ~22 KiB payload (2 stripes: stripe 0 has K=16, M=4; stripe 1 has K=1+, M=2).
-        let mut payload = vec![0u8; 22_000];
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b = ((i * 37 + 13) ^ (i >> 3)) as u8;
-        }
+        let profile = CodecProfile::V2_1440p;
+        let spec = profile.spec();
+        // ~420 KiB incompressible -> 2 stripes (stripe 0: K=16, M=2; stripe 1: K>=1, M=2)
+        let payload = make_incompressible_png_and_random(420_000);
         let orig_sha = sha256_bytes(&payload);
 
-        let (packets, stats) = build_frame_packets("corrupt_test.bin", &payload).unwrap();
+        let (packets, stats) =
+            build_frame_packets_with_options("corrupt_test.bin", &payload, profile, false).unwrap();
         assert!(stats.stripes >= 2);
-        let mask = whitening_mask();
-        let y_size = FRAME_WIDTH * FRAME_HEIGHT;
+        let mask = whitening_mask(spec.inner_encoded_bytes);
+        let inner_enc = InnerRsEncoder::new(spec.inner_ecc_len);
+        let inner_dec = InnerRsDecoder::new(spec.inner_ecc_len);
+        let y_size = spec.width * spec.height;
         let mut yuv = vec![0u8; y_size * 3 / 2];
 
         let mut recovered_packets = Vec::new();
@@ -1097,29 +1468,29 @@ mod tests {
         let mut inner_corrected_total = 0usize;
 
         for (idx, pkt) in packets.iter().enumerate() {
-            // Simulate 3 completely dropped/destroyed data frames in stripe 0 (within M=4 parity budget!)
-            if pkt.stripe_id == 0 && (pkt.shard_idx == 1 || pkt.shard_idx == 5 || pkt.shard_idx == 11) {
+            // Drop 2 full data frames in stripe 0 (exact M=2 parity budget!)
+            if pkt.stripe_id == 0 && (pkt.shard_idx == 2 || pkt.shard_idx == 11) {
                 corrupted_frames += 1;
                 continue;
             }
-            // Also drop 1 data frame in stripe 1 (within M=2 parity budget!)
+            // Drop 1 data frame in stripe 1 (within M=2 parity budget!)
             if pkt.stripe_id == 1 && pkt.shard_idx == 0 {
                 corrupted_frames += 1;
                 continue;
             }
 
-            let mut frame_bytes = encode_packet_bytes(pkt, &mask);
+            let mut frame_bytes = encode_packet_bytes(pkt, &spec, &mask, &inner_enc);
 
-            // Inject 30 corrupted bytes (spread across interleaved codewords) into frame 0
-            // to prove INNER RS(253, 229) fixes them in-place without even needing outer RS!
+            // Inject 200 contiguous corrupted bytes into frame 0 -> inner RS(255, 239) fixes all 200 in-place!
             if idx == 0 {
-                for j in 0..30 {
-                    frame_bytes[j] ^= 0xFF;
+                for slot in frame_bytes.iter_mut().take(200) {
+                    *slot ^= 0xFF;
                 }
             }
 
             render_frame_yuv420p(
                 &mut yuv,
+                &spec,
                 &frame_bytes,
                 "corrupt_test.bin",
                 payload.len(),
@@ -1128,16 +1499,15 @@ mod tests {
                 pkt,
             );
 
-            // Sample luma back from rendered frame and decode
-            let sampled = sample_luma_frame(&yuv[..y_size]).unwrap();
-            let (dec_pkt, corrected) = decode_packet_bytes(&sampled, &mask).unwrap();
+            let sampled = sample_luma_frame(&yuv[..y_size], &spec).unwrap();
+            let (dec_pkt, corrected) = decode_packet_bytes(&sampled, &spec, &mask, &inner_dec).unwrap();
             inner_corrected_total += corrected;
             recovered_packets.push(dec_pkt);
         }
 
         assert!(
-            inner_corrected_total >= 30,
-            "expected inner RS to correct >= 30 injected byte errors, got {inner_corrected_total}"
+            inner_corrected_total >= 200,
+            "expected inner RS to correct >= 200 injected byte errors, got {inner_corrected_total}"
         );
 
         let decoded = reconstruct_from_packets(
@@ -1150,35 +1520,47 @@ mod tests {
 
         assert_eq!(decoded.sha256, orig_sha);
         assert_eq!(decoded.data, payload);
-        assert_eq!(decoded.stats.outer_rs_recovered_frames, 4);
+        assert_eq!(decoded.stats.outer_rs_recovered_frames, 3);
     }
 
     #[test]
-    fn test_empty_file_roundtrip() {
+    fn test_empty_file_and_v1_backward_compat() {
         let tmp = TempDir::new().unwrap();
+        // Empty file in V2
         let mp4 = tmp.path().join("empty.mp4");
         encode_to_mp4("empty.txt", &[], &mp4, &EncodeOptions::default()).unwrap();
         let decoded = decode_from_video(&mp4).unwrap();
         assert!(decoded.data.is_empty());
         assert_eq!(decoded.filename, "empty.txt");
         assert_eq!(decoded.sha256, sha256_bytes(&[]));
+
+        // Legacy V1 720p video auto-detected & decoded cleanly!
+        let v1_data = b"legacy 720p v1 backward compatibility payload\n".repeat(100);
+        let v1_mp4 = tmp.path().join("legacy_v1.mp4");
+        let v1_opts = EncodeOptions {
+            profile: CodecProfile::V1_720p,
+            fps: 15,
+            crf: 28,
+            preset: "veryfast".to_string(),
+            all_intra: false,
+            compress: false,
+        };
+        encode_to_mp4("legacy.txt", &v1_data, &v1_mp4, &v1_opts).unwrap();
+        let dec_v1 = decode_from_video(&v1_mp4).unwrap();
+        assert_eq!(dec_v1.data, v1_data);
+        assert_eq!(dec_v1.sha256, sha256_bytes(&v1_data));
     }
 
     #[test]
-    fn test_ffmpeg_dropped_frames_and_extreme_crf_recovery() {
+    fn test_ffmpeg_dropped_frames_and_deflate_compression() {
         let tmp = TempDir::new().unwrap();
-        // ~18 KiB binary payload -> 1 full stripe of 14 data frames + 4 parity frames
-        let mut payload = vec![0u8; 18_000];
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b = ((i.wrapping_mul(251) + 17) ^ (i >> 2)) as u8;
-        }
+        // 1) Incompressible 200 KiB -> drop 2 real frames via ffmpeg select filter at CRF 34
+        let payload = make_incompressible_png_and_random(200_000);
         let orig_sha = sha256_bytes(&payload);
-
         let initial_mp4 = tmp.path().join("orig.mp4");
         encode_to_mp4("dropped.bin", &payload, &initial_mp4, &EncodeOptions::default()).unwrap();
 
-        // Literally drop frames 2 and 7 via ffmpeg select filter while re-encoding at harsh CRF 32!
-        let mangled_mp4 = tmp.path().join("mangled_crf32.mp4");
+        let mangled_mp4 = tmp.path().join("mangled_crf34.mp4");
         let st = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -1187,25 +1569,39 @@ mod tests {
                 "-i",
                 initial_mp4.to_str().unwrap(),
                 "-vf",
-                "select='not(eq(n\\,2)+eq(n\\,7))',setpts=N/FRAME_RATE/TB",
+                "select='not(eq(n\\,1)+eq(n\\,5))',setpts=N/FRAME_RATE/TB",
                 "-c:v",
                 "libx264",
+                "-g",
+                "1",
+                "-preset",
+                "medium",
                 "-crf",
-                "32",
+                "34",
                 "-pix_fmt",
                 "yuv420p",
                 mangled_mp4.to_str().unwrap(),
             ])
             .status()
             .unwrap();
-        assert!(st.success(), "ffmpeg frame-drop + CRF 32 re-encode failed");
+        assert!(st.success());
 
         let decoded = decode_from_video(&mangled_mp4).unwrap();
         assert_eq!(decoded.sha256, orig_sha);
         assert_eq!(decoded.data, payload);
-        assert_eq!(
-            decoded.stats.outer_rs_recovered_frames, 2,
-            "expected outer RS to recover exactly 2 ffmpeg-dropped frames"
+        assert_eq!(decoded.stats.outer_rs_recovered_frames, 2);
+
+        // 2) Compressible text payload shrinks drastically via deflate!
+        let text = b"fn yt_drive_fast() { /* highly compressible source code */ }\n".repeat(4000);
+        let text_mp4 = tmp.path().join("source.mp4");
+        let stats = encode_to_mp4("source.rs", &text, &text_mp4, &EncodeOptions::default()).unwrap();
+        assert!(stats.compressed, "expected deflate to activate on text");
+        assert!(
+            stats.total_frames <= 3,
+            "240 KiB of repetitive text should fit in <= 3 frames, got {}",
+            stats.total_frames
         );
+        let dec_text = decode_from_video(&text_mp4).unwrap();
+        assert_eq!(dec_text.data, text);
     }
 }
