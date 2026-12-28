@@ -30,6 +30,16 @@ open ~/yt-drive/.videos/photo.png.mp4
 
 Press `Ctrl+C` (or send `SIGTERM`) to flush pending encodes and unmount cleanly.
 
+### Decode any YouTube URL with zero auth
+
+Anyone can pull and verify a file directly from a public/unlisted `yt-drive` YouTube link (or local `.mp4`) with one command:
+
+```bash
+./target/release/yt-drive decode https://youtu.be/<video-id>
+./target/release/yt-drive decode https://youtu.be/<video-id> output.bin
+./target/release/yt-drive decode https://youtu.be/<video-id> - | shasum -a 256
+```
+
 ## How the codec survives YouTube transcoding
 
 Files are optionally deflate-compressed (when shrinking by `>= 5%`), framed with a manifest header, and encoded into `2560x1440` `yuv420p` (`24 fps`) video frames (`632x336` grid of `4x4` luma-only blocks — `24,790` net payload bytes/frame):
