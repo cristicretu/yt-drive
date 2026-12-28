@@ -374,7 +374,7 @@ impl YouTubeBackend {
         let output = Command::new("yt-dlp")
             .args([
                 "-f",
-                "bestvideo[height>=720][ext=mp4]/bestvideo[height>=720]/bestvideo/best",
+                "bestvideo[height>=1440]/bestvideo[height>=1080]/bestvideo[height>=720]/bestvideo/best",
                 "--no-part",
                 "--quiet",
                 "-o",
@@ -411,17 +411,27 @@ impl StorageBackend for YouTubeBackend {
         let opts = self.encode_opts.clone();
         let mp4_for_encode = local_mp4.clone();
 
+        let t_enc = std::time::Instant::now();
         let stats = tokio::task::spawn_blocking(move || {
             encode_to_mp4(&filename, &bytes, &mp4_for_encode, &opts)
         })
         .await
         .context("encode task panicked")??;
+        let enc_secs = t_enc.elapsed().as_secs_f64();
 
         let title = format!("yt-drive: {rel_path}");
+        let t_up = std::time::Instant::now();
         let video_id = self.upload_resumable_unlisted(&title, &local_mp4).await?;
+        let up_secs = t_up.elapsed().as_secs_f64();
+        let dur_secs = stats.total_frames as f64 / self.encode_opts.fps.max(1) as f64;
         info!(
-            "uploaded {rel_path} to YouTube unlisted video https://youtu.be/{video_id} ({} frames, {} B)",
-            stats.total_frames, stats.mp4_bytes
+            "uploaded {rel_path} -> https://youtu.be/{video_id} ({} B -> {} frames / {:.1}s video, {:.2} MB MP4, encode={:.2}s, upload={:.2}s)",
+            stats.input_bytes,
+            stats.total_frames,
+            dur_secs,
+            stats.mp4_bytes as f64 / 1_000_000.0,
+            enc_secs,
+            up_secs
         );
 
         Ok(StoredVideo {
@@ -624,7 +634,20 @@ impl DriveStore {
     }
 
     /// Encode & persist a file through the backend, update manifest, and populate LRU cache (if enabled).
+    /// Skips re-encoding and re-uploading when an identical SHA-256 is already stored at `rel_path`.
     pub async fn put_file(&self, rel_path: &str, data: &[u8], mode: u32) -> Result<ManifestEntry> {
+        let sha_hex = hex_encode(&sha256_bytes(data));
+        {
+            let guard = self.manifest.read().await;
+            if let Some(existing) = guard.files.get(rel_path)
+                && existing.sha256 == sha_hex
+                && existing.size == data.len() as u64
+            {
+                debug!("put_file({rel_path}): content unchanged (sha256={}), skipping re-upload", &sha_hex[..12]);
+                return Ok(existing.clone());
+            }
+        }
+
         let stored = self.backend.put_file(rel_path, data).await?;
         let mtime_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)

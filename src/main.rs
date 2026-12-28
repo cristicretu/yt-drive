@@ -8,7 +8,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use yt_drive::backend::{DriveStore, LocalSimulatorBackend, StorageBackend, YouTubeBackend};
-use yt_drive::codec::{EncodeOptions, hex_encode, render_preview_png};
+use yt_drive::codec::{CodecProfile, EncodeOptions, hex_encode, render_preview_png};
 use yt_drive::vfs::{YtDriveNfs, YtDriveVfs};
 
 #[derive(Parser, Debug)]
@@ -46,13 +46,21 @@ struct Cli {
     #[arg(long, default_value_t = 128)]
     cache_mb: usize,
 
-    /// H.264 CRF quantization factor for video encoding (default 28 = YouTube-style lossy compression).
-    #[arg(long, default_value_t = 28)]
+    /// H.264 CRF quantization factor for video encoding (default 34 with -g 1 all-intra).
+    #[arg(long, default_value_t = 34)]
     crf: u8,
 
     /// Video frame rate (fps).
-    #[arg(long, default_value_t = 15)]
+    #[arg(long, default_value_t = 24)]
     fps: u32,
+
+    /// Use legacy 720p 8x8 codec profile instead of high-density 1440p 4x4.
+    #[arg(long)]
+    legacy_720p: bool,
+
+    /// Disable fast deflate pre-compression of compressible files.
+    #[arg(long)]
+    no_compress: bool,
 
     /// Localhost TCP port to bind the NFSv3 server on (0 picks an ephemeral port).
     #[arg(long, default_value_t = 0)]
@@ -212,9 +220,16 @@ async fn main() -> Result<()> {
 
     let data_dir = expand_tilde(&cli.data_dir);
     let encode_opts = EncodeOptions {
+        profile: if cli.legacy_720p {
+            CodecProfile::V1_720p
+        } else {
+            CodecProfile::V2_1440p
+        },
         fps: cli.fps,
         crf: cli.crf,
-        preset: "veryfast".to_string(),
+        preset: "medium".to_string(),
+        all_intra: !cli.legacy_720p,
+        compress: !cli.no_compress,
     };
 
     let backend: Arc<dyn StorageBackend> = if cli.youtube {

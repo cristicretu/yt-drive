@@ -414,7 +414,7 @@ fn test_live_nfs_tcp_binary_e2e_cold_restart_and_throughput() {
             .unwrap();
         let probe_str = String::from_utf8_lossy(&probe_out.stdout).trim().to_string();
         eprintln!("[E2E] .videos/nested/photo.png.mp4 ffprobe: {probe_str} ({} B)", mp4_bytes.len());
-        assert_eq!(probe_str, "h264,1280,720,yuv420p");
+        assert_eq!(probe_str, "h264,2560,1440,yuv420p");
 
         cli.umount("/");
     }
