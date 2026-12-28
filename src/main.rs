@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,19 +9,34 @@ use tokio::process::Command;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use yt_drive::backend::{DriveStore, LocalSimulatorBackend, StorageBackend, YouTubeBackend};
-use yt_drive::codec::{CodecProfile, EncodeOptions, hex_encode, render_preview_png};
+use yt_drive::codec::{CodecProfile, EncodeOptions, decode_from_video, hex_encode, render_preview_png};
 use yt_drive::vfs::{YtDriveNfs, YtDriveVfs};
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Decode a yt-drive YouTube URL or local video file back into the original file (no OAuth required).
+    Decode {
+        /// YouTube URL (https://youtu.be/... or youtube.com/watch?v=...) or local video file path.
+        source: String,
+
+        /// Output file path (defaults to the embedded filename in the current directory; pass "-" for stdout).
+        output: Option<PathBuf>,
+    },
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "yt-drive",
     version,
-    about = "Zero-kext macOS virtual hard drive storing files in YouTube-compression-proof video frames"
+    about = "Zero-kext macOS virtual hard drive storing files in YouTube-compression-proof video frames",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Directory where yt-drive will be mounted (created if missing).
-    #[arg(default_value = "~/yt-drive")]
-    mountpoint: PathBuf,
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Directory where yt-drive will be mounted (created if missing; defaults to ~/yt-drive).
+    mountpoint: Option<PathBuf>,
 
     /// Data directory for manifest.json and local MP4 video store.
     #[arg(long, default_value = "~/.yt-drive")]
@@ -178,6 +194,108 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+async fn run_decode(source: &str, output: Option<&Path>) -> Result<()> {
+    let is_url = source.starts_with("http://") || source.starts_with("https://");
+    let mut temp_file: Option<PathBuf> = None;
+
+    let video_path = if is_url {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let dl_path = std::env::temp_dir().join(format!(
+            "yt-drive-decode-{}-{ts}.vid",
+            std::process::id()
+        ));
+        eprintln!("yt-drive: downloading {source} via yt-dlp...");
+        let out = Command::new("yt-dlp")
+            .args([
+                "-f",
+                "bestvideo[height>=1440]/bestvideo[height>=1080]/bestvideo[height>=720]/bestvideo/best",
+                "--no-part",
+                "--quiet",
+                "-o",
+            ])
+            .arg(&dl_path)
+            .arg(source)
+            .output()
+            .await
+            .context("failed to execute yt-dlp (install via `brew install yt-dlp`)")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("yt-dlp download failed: {}", stderr.trim());
+        }
+        temp_file = Some(dl_path.clone());
+        dl_path
+    } else {
+        expand_tilde(Path::new(source))
+    };
+
+    let t0 = std::time::Instant::now();
+    let decode_path = video_path.clone();
+    let decoded_res = tokio::task::spawn_blocking(move || decode_from_video(&decode_path))
+        .await
+        .context("decode task panicked")?;
+    if let Some(tmp) = temp_file {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let decoded = decoded_res?;
+    let dt = t0.elapsed().as_secs_f64();
+
+    let sha_hex = hex_encode(&decoded.sha256);
+    if output == Some(Path::new("-")) {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&decoded.data)?;
+        stdout.flush()?;
+        eprintln!(
+            "yt-drive: decoded {} ({} B, {}/{} frames, inner_rs_fixed={}, outer_rs_recovered={}, {:.2}s, sha256={sha_hex})",
+            decoded.filename,
+            decoded.data.len(),
+            decoded.stats.valid_frames,
+            decoded.stats.frames_read,
+            decoded.stats.inner_rs_corrected_bytes,
+            decoded.stats.outer_rs_recovered_frames,
+            dt,
+        );
+        return Ok(());
+    }
+
+    let out_path = match output {
+        Some(p) => expand_tilde(p),
+        None => {
+            // Strip any directory components from embedded filename to prevent path traversal.
+            let safe_name = Path::new(&decoded.filename)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .unwrap_or("decoded.bin");
+            PathBuf::from(safe_name)
+        }
+    };
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&out_path, &decoded.data)
+        .with_context(|| format!("failed writing decoded file {}", out_path.display()))?;
+
+    eprintln!(
+        "yt-drive: decoded {} ({} B, {}/{} frames, inner_rs_fixed={}, outer_rs_recovered={}, {:.2}s)",
+        decoded.filename,
+        decoded.data.len(),
+        decoded.stats.valid_frames,
+        decoded.stats.frames_read,
+        decoded.stats.inner_rs_corrected_bytes,
+        decoded.stats.outer_rs_recovered_frames,
+        dt,
+    );
+    eprintln!("sha256:   {sha_hex}");
+    eprintln!("saved:    {}", out_path.display());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -193,6 +311,10 @@ async fn main() -> Result<()> {
         .with_env_filter(env_filter)
         .with_target(false)
         .init();
+
+    if let Some(Commands::Decode { source, output }) = &cli.command {
+        return run_decode(source, output.as_deref()).await;
+    }
 
     // Preview frame render sub-mode
     if let Some(paths) = &cli.render_preview {
@@ -253,7 +375,11 @@ async fn main() -> Result<()> {
     let vfs = YtDriveVfs::new(store.clone()).await;
     let nfs = YtDriveNfs::new(vfs.clone());
 
-    let mountpoint_raw = expand_tilde(&cli.mountpoint);
+    let mountpoint_raw = expand_tilde(
+        cli.mountpoint
+            .as_deref()
+            .unwrap_or_else(|| Path::new("~/yt-drive")),
+    );
     if !cli.no_mount {
         std::fs::create_dir_all(&mountpoint_raw).with_context(|| {
             format!(
