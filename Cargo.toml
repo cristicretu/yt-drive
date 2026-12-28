@@ -5,6 +5,8 @@ edition = "2024"
 description = "Zero-kext macOS virtual hard drive that encodes arbitrary files into YouTube-compression-proof video frames with concatenated Reed-Solomon FEC"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/cristicretu/yt-drive"
+homepage = "https://github.com/cristicretu/yt-drive"
 keywords = ["youtube", "nfs", "filesystem", "macos", "reed-solomon"]
 categories = ["command-line-utilities", "filesystem", "encoding"]
 
