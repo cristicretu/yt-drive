@@ -1,0 +1,39 @@
+[package]
+name = "yt-drive"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-kext macOS virtual hard drive that encodes arbitrary files into YouTube-compression-proof video frames with concatenated Reed-Solomon FEC"
+license = "MIT"
+readme = "README.md"
+keywords = ["youtube", "nfs", "filesystem", "macos", "reed-solomon"]
+categories = ["command-line-utilities", "filesystem", "encoding"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+crc32fast = "1"
+dashmap = "6"
+dirs = "5"
+libc = "0.2"
+lru = "0.12"
+nfsserve = "0.11.0"
+png = "0.17"
+reed-solomon = "0.2.1"
+reed-solomon-erasure = "6.0.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process", "fs", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
