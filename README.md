@@ -20,11 +20,12 @@ cargo build --release
 
 Once mounted, use `~/yt-drive` like a normal folder. Every file's encoded `.mp4` is also exposed read-only under `~/yt-drive/.videos/`. Press `Ctrl+C` to unmount.
 
-To decode a file directly from a YouTube link without OAuth:
+To decode a file directly from a YouTube link without OAuth (downloads and opens the PDF from the demo):
 
 ```bash
-./target/release/yt-drive decode https://youtu.be/DncofaDuXOQ - | shasum -a 256
-# 062905a8e57eabe9382bbd5d37299a870cf046dd6d33521b56f4a3c2959ac0ad
+cargo install --git https://github.com/cristicretu/yt-drive
+yt-drive decode --open https://youtu.be/WUk3bjq6ttQ
+# sha256: 7f255cfaac136bf19fe045f062953b17f124f8df6a87111144625eda3f83787b
 ```
 
 ## How it works
